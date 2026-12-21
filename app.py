@@ -4,28 +4,31 @@ import requests
 import pandas as pd
 import xml.etree.ElementTree as ET
 import re
-from urllib.parse import urlparse
+import gzip
+from urllib.parse import urlparse, urljoin
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
-from concurrent.futures import ThreadPoolExecutor
+from html import unescape
 
-# --------------------------------------------------
+# ==================================================
 # 1. PAGE CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="Growth99 Sitemap Extractor",
-    page_icon="🗺️",
+    page_icon="⚡",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-# --------------------------------------------------
-# 2. CSS
-# --------------------------------------------------
+# ==================================================
+# 2. CUSTOM CSS
+# ==================================================
 
 st.markdown("""
 <style>
+
 .block-container {
     padding-top: 2rem;
     padding-bottom: 3rem;
@@ -34,6 +37,13 @@ st.markdown("""
 .main-title {
     font-size: 30px;
     font-weight: 700;
+    margin-bottom: 5px;
+}
+
+.subtitle {
+    color: #777;
+    font-size: 15px;
+    margin-bottom: 20px;
 }
 
 .stButton button {
@@ -41,37 +51,52 @@ st.markdown("""
     font-weight: 600;
 }
 
-.status-box {
+.metric-card {
     padding: 15px;
-    border-radius: 8px;
-    background: #e8f5e9;
-    border: 1px solid #a5d6a7;
-    margin-bottom: 15px;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
 }
+
 </style>
 """, unsafe_allow_html=True)
 
-# --------------------------------------------------
+# ==================================================
 # 3. CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; Growth99SitemapExtractor/1.0)"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/xml,text/xml,text/plain,*/*"
 }
 
-TIMEOUT = 20
+TIMEOUT = 30
+MAX_WORKERS = 5
 
 COMMON_SITEMAPS = [
     "/sitemap.xml",
     "/sitemap_index.xml",
+    "/sitemap-index.xml",
     "/wp-sitemap.xml",
     "/sitemap/sitemap-index.xml",
-    "/post-sitemap.xml"
+    "/post-sitemap.xml",
+    "/page-sitemap.xml",
+    "/sitemap.xml.gz",
+    "/sitemap_index.xml.gz"
 ]
 
-# --------------------------------------------------
-# 4. URL NORMALIZATION
-# --------------------------------------------------
+URL_COLUMNS = [
+    "Full URL",
+    "Last Modified",
+    "URL Path / Slug"
+]
+
+# ==================================================
+# 4. NORMALIZE WEBSITE URL
+# ==================================================
 
 def normalize_url(url):
 
@@ -80,12 +105,17 @@ def normalize_url(url):
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url
 
+    parsed = urlparse(url)
+
+    if not parsed.netloc:
+        raise ValueError("Invalid website URL.")
+
     return url.rstrip("/")
 
 
-# --------------------------------------------------
+# ==================================================
 # 5. FETCH URL
-# --------------------------------------------------
+# ==================================================
 
 def fetch_url(url):
 
@@ -98,28 +128,85 @@ def fetch_url(url):
             allow_redirects=True
         )
 
+        content = response.content
+
+        # Detect and decompress gzip files
+        if content[:2] == b"\x1f\x8b":
+
+            try:
+                content = gzip.decompress(content)
+            except Exception:
+                pass
+
+        text_content = content.decode(
+            "utf-8",
+            errors="replace"
+        )
+
         return {
             "status": response.status_code,
-            "content": response.text,
-            "final_url": response.url
+            "content": text_content,
+            "final_url": response.url,
+            "error": ""
         }
 
-    except requests.RequestException:
+    except requests.RequestException as e:
 
         return {
             "status": 0,
             "content": "",
-            "final_url": url
+            "final_url": url,
+            "error": str(e)
+        }
+
+    except Exception as e:
+
+        return {
+            "status": 0,
+            "content": "",
+            "final_url": url,
+            "error": str(e)
         }
 
 
-# --------------------------------------------------
-# 6. DISCOVER SITEMAPS FROM ROBOTS.TXT
-# --------------------------------------------------
+# ==================================================
+# 6. CHECK VALID SITEMAP XML
+# ==================================================
+
+def is_valid_sitemap(content):
+
+    if not content:
+        return False
+
+    try:
+
+        root = ET.fromstring(content)
+
+        root_name = root.tag.split("}")[-1].lower()
+
+        return root_name in ["urlset", "sitemapindex"]
+
+    except ET.ParseError:
+
+        return bool(
+            re.search(
+                r"<(sitemapindex|urlset)\b",
+                content,
+                re.I
+            )
+        )
+
+
+# ==================================================
+# 7. DISCOVER SITEMAPS THROUGH ROBOTS.TXT
+# ==================================================
 
 def find_sitemaps_in_robots(base_url):
 
-    robots_url = base_url + "/robots.txt"
+    robots_url = urljoin(
+        base_url.rstrip("/") + "/",
+        "robots.txt"
+    )
 
     response = fetch_url(robots_url)
 
@@ -130,54 +217,123 @@ def find_sitemaps_in_robots(base_url):
         for line in response["content"].splitlines():
 
             match = re.match(
-                r"^\s*Sitemap:\s*(.+)$",
+                r"^\s*Sitemap:\s*(.+?)\s*$",
                 line,
                 re.I
             )
 
             if match:
 
-                sitemaps.append(match.group(1).strip())
+                sitemap_url = match.group(1).strip()
 
-    return list(dict.fromkeys(sitemaps))
+                sitemap_url = urljoin(
+                    response["final_url"],
+                    sitemap_url
+                )
+
+                sitemaps.append(sitemap_url)
+
+    return list(dict.fromkeys(sitemaps)), response
 
 
-# --------------------------------------------------
-# 7. FALLBACK SITEMAP DISCOVERY
-# --------------------------------------------------
+# ==================================================
+# 8. SITEMAP DISCOVERY
+# ==================================================
 
-def discover_sitemaps(base_url):
+def discover_sitemaps(input_url):
 
-    discovered = find_sitemaps_in_robots(base_url)
+    discovered = []
+    diagnostics = []
 
-    if discovered:
-        return discovered
+    # Direct sitemap URL support
+    if re.search(
+        r"\.(xml|xml\.gz)(\?.*)?$",
+        input_url,
+        re.I
+    ):
 
+        response = fetch_url(input_url)
+
+        diagnostics.append({
+            "URL": input_url,
+            "Source": "Direct Sitemap URL",
+            "HTTP Status": response["status"],
+            "Result": (
+                "Valid sitemap"
+                if response["status"] == 200
+                and is_valid_sitemap(response["content"])
+                else "Invalid or inaccessible sitemap"
+            )
+        })
+
+        if (
+            response["status"] == 200
+            and is_valid_sitemap(response["content"])
+        ):
+
+            return [response["final_url"]], diagnostics
+
+        return [], diagnostics
+
+    base_url = input_url.rstrip("/")
+
+    # Step 1: robots.txt
+    robots_sitemaps, robots_response = find_sitemaps_in_robots(
+        base_url
+    )
+
+    diagnostics.append({
+        "URL": urljoin(base_url + "/", "robots.txt"),
+        "Source": "robots.txt",
+        "HTTP Status": robots_response["status"],
+        "Result": (
+            f"{len(robots_sitemaps)} sitemap(s) declared"
+            if robots_sitemaps
+            else "No sitemap declaration found"
+        )
+    })
+
+    discovered.extend(robots_sitemaps)
+
+    # Step 2: Check common sitemap locations
     for path in COMMON_SITEMAPS:
 
-        sitemap_url = base_url + path
+        sitemap_url = urljoin(
+            base_url + "/",
+            path.lstrip("/")
+        )
 
         response = fetch_url(sitemap_url)
 
-        if response["status"] == 200:
+        valid = (
+            response["status"] == 200
+            and is_valid_sitemap(response["content"])
+        )
 
-            content = response["content"]
+        diagnostics.append({
+            "URL": sitemap_url,
+            "Source": "Common Sitemap Location",
+            "HTTP Status": response["status"],
+            "Result": (
+                "Valid sitemap"
+                if valid
+                else "Not a valid sitemap"
+            )
+        })
 
-            if re.search(
-                r"<(sitemapindex|urlset)\b",
-                content,
-                re.I
-            ):
+        if valid:
 
-                discovered.append(sitemap_url)
-                break
+            discovered.append(response["final_url"])
 
-    return discovered
+    # Remove duplicate sitemap references
+    discovered = list(dict.fromkeys(discovered))
+
+    return discovered, diagnostics
 
 
-# --------------------------------------------------
-# 8. XML CLEANING
-# --------------------------------------------------
+# ==================================================
+# 9. XML SANITIZATION
+# ==================================================
 
 def sanitize_xml(content):
 
@@ -194,99 +350,26 @@ def sanitize_xml(content):
     return content
 
 
-# --------------------------------------------------
-# 9. XML TAG HELPER
-# --------------------------------------------------
+# ==================================================
+# 10. XML TAG HELPER
+# ==================================================
 
 def get_tag(element, tag_name):
 
     for child in element:
 
-        if child.tag.split("}")[-1] == tag_name:
+        current_tag = child.tag.split("}")[-1].lower()
+
+        if current_tag == tag_name.lower():
 
             return (child.text or "").strip()
 
     return ""
 
 
-# --------------------------------------------------
-# 10. RECURSIVE SITEMAP RESOLUTION
-# --------------------------------------------------
-
-def resolve_sitemap_tree(
-    sitemap_url,
-    final_sitemaps,
-    visited
-):
-
-    if sitemap_url in visited:
-        return
-
-    visited.add(sitemap_url)
-
-    response = fetch_url(sitemap_url)
-
-    if response["status"] != 200:
-        return
-
-    try:
-
-        content = sanitize_xml(response["content"])
-
-        root = ET.fromstring(content)
-
-        root_name = root.tag.split("}")[-1]
-
-        if root_name == "sitemapindex":
-
-            for sitemap in root:
-
-                if sitemap.tag.split("}")[-1] == "sitemap":
-
-                    loc = get_tag(sitemap, "loc")
-
-                    if loc:
-
-                        resolve_sitemap_tree(
-                            loc,
-                            final_sitemaps,
-                            visited
-                        )
-
-        elif root_name == "urlset":
-
-            final_sitemaps.append(sitemap_url)
-
-    except ET.ParseError:
-
-        # Regex fallback for malformed XML
-
-        content = response["content"]
-
-        if re.search(r"<sitemapindex\b", content, re.I):
-
-            matches = re.findall(
-                r"<loc[^>]*>(.*?)</loc>",
-                content,
-                re.I | re.S
-            )
-
-            for loc in matches:
-
-                resolve_sitemap_tree(
-                    loc.strip(),
-                    final_sitemaps,
-                    visited
-                )
-
-        elif re.search(r"<urlset\b", content, re.I):
-
-            final_sitemaps.append(sitemap_url)
-
-
-# --------------------------------------------------
-# 11. URL PATH EXTRACTION
-# --------------------------------------------------
+# ==================================================
+# 11. EXTRACT URL PATH
+# ==================================================
 
 def get_url_path(url):
 
@@ -301,9 +384,120 @@ def get_url_path(url):
         return "/"
 
 
-# --------------------------------------------------
-# 12. EXTRACT URL DETAILS
-# --------------------------------------------------
+# ==================================================
+# 12. RECURSIVE SITEMAP RESOLUTION
+# ==================================================
+
+def resolve_sitemap_tree(
+    sitemap_url,
+    final_sitemaps,
+    visited,
+    errors
+):
+
+    if sitemap_url in visited:
+        return
+
+    visited.add(sitemap_url)
+
+    response = fetch_url(sitemap_url)
+
+    if response["status"] != 200:
+
+        errors.append({
+            "Sitemap URL": sitemap_url,
+            "Issue": (
+                response["error"]
+                if response["error"]
+                else f"HTTP {response['status']}"
+            )
+        })
+
+        return
+
+    content = sanitize_xml(response["content"])
+
+    try:
+
+        root = ET.fromstring(content)
+
+        root_name = root.tag.split("}")[-1].lower()
+
+        if root_name == "sitemapindex":
+
+            for sitemap in root:
+
+                if sitemap.tag.split("}")[-1].lower() == "sitemap":
+
+                    loc = get_tag(sitemap, "loc")
+
+                    if loc:
+
+                        child_url = urljoin(
+                            response["final_url"],
+                            loc
+                        )
+
+                        resolve_sitemap_tree(
+                            child_url,
+                            final_sitemaps,
+                            visited,
+                            errors
+                        )
+
+        elif root_name == "urlset":
+
+            final_sitemaps.append(response["final_url"])
+
+    except ET.ParseError:
+
+        # Regex fallback for malformed XML
+
+        if re.search(
+            r"<sitemapindex\b",
+            content,
+            re.I
+        ):
+
+            matches = re.findall(
+                r"<loc[^>]*>(.*?)</loc>",
+                content,
+                re.I | re.S
+            )
+
+            for loc in matches:
+
+                child_url = urljoin(
+                    response["final_url"],
+                    unescape(loc.strip())
+                )
+
+                resolve_sitemap_tree(
+                    child_url,
+                    final_sitemaps,
+                    visited,
+                    errors
+                )
+
+        elif re.search(
+            r"<urlset\b",
+            content,
+            re.I
+        ):
+
+            final_sitemaps.append(response["final_url"])
+
+        else:
+
+            errors.append({
+                "Sitemap URL": sitemap_url,
+                "Issue": "Unable to parse sitemap XML"
+            })
+
+
+# ==================================================
+# 13. PARSE INDIVIDUAL URLSET
+# ==================================================
 
 def parse_urlset(sitemap_url):
 
@@ -312,17 +506,18 @@ def parse_urlset(sitemap_url):
     response = fetch_url(sitemap_url)
 
     if response["status"] != 200:
-        return results
+
+        return results, f"HTTP {response['status']}"
+
+    content = sanitize_xml(response["content"])
 
     try:
-
-        content = sanitize_xml(response["content"])
 
         root = ET.fromstring(content)
 
         for url_element in root:
 
-            if url_element.tag.split("}")[-1] != "url":
+            if url_element.tag.split("}")[-1].lower() != "url":
                 continue
 
             loc = get_tag(url_element, "loc")
@@ -330,7 +525,10 @@ def parse_urlset(sitemap_url):
             if not loc:
                 continue
 
-            lastmod = get_tag(url_element, "lastmod") or "N/A"
+            lastmod = get_tag(
+                url_element,
+                "lastmod"
+            ) or "N/A"
 
             results.append({
                 "Full URL": loc,
@@ -344,7 +542,7 @@ def parse_urlset(sitemap_url):
 
         blocks = re.findall(
             r"<url\b[^>]*>(.*?)</url>",
-            response["content"],
+            content,
             re.I | re.S
         )
 
@@ -365,11 +563,14 @@ def parse_urlset(sitemap_url):
             if not loc_match:
                 continue
 
-            loc = loc_match.group(1).strip()
+            loc = unescape(
+                loc_match.group(1).strip()
+            )
 
             lastmod = (
-                lastmod_match.group(1).strip()
-                if lastmod_match else "N/A"
+                unescape(lastmod_match.group(1).strip())
+                if lastmod_match
+                else "N/A"
             )
 
             results.append({
@@ -378,132 +579,38 @@ def parse_urlset(sitemap_url):
                 "URL Path / Slug": get_url_path(loc)
             })
 
-    return results
+    return results, ""
 
 
-# --------------------------------------------------
-# 13. EXCEL / CSV EXPORT
-# --------------------------------------------------
+# ==================================================
+# 14. EXTRACT ALL SITEMAPS
+# ==================================================
 
-def create_csv(data):
+def extract_all_sitemaps(final_sitemaps):
 
-    df = pd.DataFrame(data)
+    sitemap_results = {}
+    extraction_errors = []
 
-    return df.to_csv(index=False).encode("utf-8-sig")
+    with ThreadPoolExecutor(
+        max_workers=MAX_WORKERS
+    ) as executor:
 
+        futures = {
+            executor.submit(
+                parse_urlset,
+                sitemap
+            ): sitemap
 
-# --------------------------------------------------
-# 14. MAIN APPLICATION
-# --------------------------------------------------
+            for sitemap in final_sitemaps
+        }
 
-st.markdown(
-    '<div class="main-title">🗺️ Growth99 Sitemap Extractor</div>',
-    unsafe_allow_html=True
-)
+        for future in as_completed(futures):
 
-st.write(
-    "Discover website sitemaps and extract all indexed URLs "
-    "with their last modified dates."
-)
+            sitemap_url = futures[future]
 
-st.divider()
+            try:
 
-website_url = st.text_input(
-    "Enter Website URL",
-    placeholder="https://example.com"
-)
-
-scan_button = st.button(
-    "🔍 Discover & Extract Sitemap",
-    type="primary",
-    use_container_width=True
-)
-
-# --------------------------------------------------
-# 15. RUN EXTRACTION
-# --------------------------------------------------
-
-if scan_button:
-
-    if not website_url.strip():
-
-        st.error("Please enter a valid website URL.")
-
-    else:
-
-        base_url = normalize_url(website_url)
-
-        parsed = urlparse(base_url)
-
-        if not parsed.netloc or parsed.scheme not in ("http", "https"):
-
-            st.error("Please enter a valid website URL.")
-
-            st.stop()
-
-        with st.spinner("Discovering website sitemaps..."):
-
-            discovered = discover_sitemaps(base_url)
-
-        if not discovered:
-
-            st.error(
-                "No sitemap found. The website may not have "
-                "a public sitemap or may be blocking automated access."
-            )
-
-            st.stop()
-
-        st.success(
-            f"Found {len(discovered)} sitemap entry point(s)."
-        )
-
-        final_sitemaps = []
-        visited = set()
-
-        progress = st.progress(0)
-
-        for index, sitemap in enumerate(discovered):
-
-            resolve_sitemap_tree(
-                sitemap,
-                final_sitemaps,
-                visited
-            )
-
-            progress.progress(
-                (index + 1) / len(discovered)
-            )
-
-        final_sitemaps = list(dict.fromkeys(final_sitemaps))
-
-        if not final_sitemaps:
-
-            st.error(
-                "Sitemap entry point found, but no valid URL sets "
-                "could be extracted."
-            )
-
-            st.stop()
-
-        # Extract individual sitemap data
-
-        sitemap_results = {}
-
-        all_urls = []
-
-        with st.spinner("Extracting sitemap URLs..."):
-
-            with ThreadPoolExecutor(max_workers=5) as executor:
-
-                extracted = list(
-                    executor.map(
-                        parse_urlset,
-                        final_sitemaps
-                    )
-                )
-
-            for sitemap_url, data in zip(final_sitemaps, extracted):
+                data, error = future.result()
 
                 if data:
 
@@ -517,103 +624,374 @@ if scan_button:
                         "data": data
                     }
 
-                    all_urls.extend(data)
+                elif error:
 
-        if not all_urls:
+                    extraction_errors.append({
+                        "Sitemap URL": sitemap_url,
+                        "Issue": error
+                    })
 
-            st.warning("No URLs could be extracted.")
+            except Exception as e:
 
-            st.stop()
+                extraction_errors.append({
+                    "Sitemap URL": sitemap_url,
+                    "Issue": str(e)
+                })
 
-        # --------------------------------------------------
-        # SUMMARY
-        # --------------------------------------------------
+    return sitemap_results, extraction_errors
 
-        st.divider()
 
-        st.subheader("Extraction Summary")
+# ==================================================
+# 15. CSV GENERATION
+# ==================================================
 
-        col1, col2, col3 = st.columns(3)
+def create_csv(data):
 
-        col1.metric(
-            "Sitemap Files",
-            len(sitemap_results)
+    df = pd.DataFrame(
+        data,
+        columns=URL_COLUMNS
+    )
+
+    return df.to_csv(
+        index=False
+    ).encode("utf-8-sig")
+
+
+# ==================================================
+# 16. MAIN APPLICATION UI
+# ==================================================
+
+st.markdown(
+    '<div class="main-title">⚡ Growth99 Sitemap Extractor</div>',
+    unsafe_allow_html=True
+)
+
+st.markdown(
+    '<div class="subtitle">'
+    'Discover website sitemaps and extract all URLs with their last modified dates.'
+    '</div>',
+    unsafe_allow_html=True
+)
+
+st.divider()
+
+website_url = st.text_input(
+    "Enter Website URL or Sitemap URL",
+    placeholder="https://example.com",
+    help="You can enter a main website URL or a direct sitemap.xml URL."
+)
+
+scan_button = st.button(
+    "🔍 Discover & Extract Sitemap",
+    type="primary",
+    use_container_width=True
+)
+
+# ==================================================
+# 17. EXECUTE SCAN
+# ==================================================
+
+if scan_button:
+
+    if not website_url.strip():
+
+        st.error("Please enter a website URL.")
+
+        st.stop()
+
+    try:
+
+        base_url = normalize_url(website_url)
+
+    except ValueError:
+
+        st.error("Please enter a valid website URL.")
+
+        st.stop()
+
+    st.session_state.pop("sitemap_scan_results", None)
+
+    # --------------------------------------------------
+    # DISCOVER SITEMAPS
+    # --------------------------------------------------
+
+    with st.spinner("Discovering website sitemaps..."):
+
+        discovered, diagnostics = discover_sitemaps(
+            base_url
         )
 
-        col2.metric(
-            "Total URLs Extracted",
-            len(all_urls)
+    # --------------------------------------------------
+    # DISCOVERY DIAGNOSTICS
+    # --------------------------------------------------
+
+    if not discovered:
+
+        st.error("No valid sitemap discovered.")
+
+        st.warning(
+            "The website may not have a public sitemap, "
+            "or the server may be blocking automated requests."
         )
 
-        col3.metric(
-            "Scan Date",
-            datetime.now().strftime("%d %b %Y")
-        )
-
-        st.markdown(
-            f"""
-            <div class="status-box">
-            <strong>Extraction Completed Successfully</strong><br>
-            Website: {base_url}<br>
-            Sitemap Files: {len(sitemap_results)}<br>
-            Total URLs: {len(all_urls)}
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-        # --------------------------------------------------
-        # ALL URLS
-        # --------------------------------------------------
-
-        st.subheader("All Extracted URLs")
-
-        all_df = pd.DataFrame(all_urls)
+        st.subheader("Discovery Diagnostics")
 
         st.dataframe(
-            all_df,
+            pd.DataFrame(diagnostics),
             use_container_width=True,
             hide_index=True
         )
 
-        st.download_button(
-            "⬇️ Download All URLs (CSV)",
-            data=create_csv(all_urls),
-            file_name="sitemap_all_urls.csv",
-            mime="text/csv",
-            use_container_width=True
+        st.info(
+            "Tip: Try entering the direct sitemap URL, "
+            "for example https://example.com/sitemap.xml"
         )
 
-        # --------------------------------------------------
-        # INDIVIDUAL SITEMAPS
-        # --------------------------------------------------
+        st.stop()
 
-        st.divider()
+    st.success(
+        f"Discovered {len(discovered)} sitemap entry point(s)."
+    )
 
-        st.subheader("Individual Sitemap Details")
+    # --------------------------------------------------
+    # RESOLVE SITEMAP INDEXES
+    # --------------------------------------------------
 
-        for sitemap_url, result in sitemap_results.items():
+    final_sitemaps = []
+    visited = set()
+    resolution_errors = []
 
-            with st.expander(
-                f"{result['name']} — {len(result['data'])} URLs"
-            ):
+    progress_bar = st.progress(0)
 
-                st.caption(sitemap_url)
+    status_text = st.empty()
 
-                df = pd.DataFrame(result["data"])
+    for index, sitemap in enumerate(discovered):
 
-                st.dataframe(
-                    df,
-                    use_container_width=True,
-                    hide_index=True
-                )
+        status_text.write(
+            f"Resolving sitemap {index + 1} of {len(discovered)}..."
+        )
 
-                st.download_button(
-                    "Download This Sitemap (CSV)",
-                    data=create_csv(result["data"]),
-                    file_name=f"{result['name']}.csv",
-                    mime="text/csv",
-                    key=f"download_{sitemap_url}"
-                )
+        resolve_sitemap_tree(
+            sitemap,
+            final_sitemaps,
+            visited,
+            resolution_errors
+        )
 
-        st.success("Sitemap extraction completed!")
+        progress_bar.progress(
+            (index + 1) / len(discovered)
+        )
+
+    final_sitemaps = list(
+        dict.fromkeys(final_sitemaps)
+    )
+
+    status_text.empty()
+    progress_bar.empty()
+
+    if not final_sitemaps:
+
+        st.error(
+            "Sitemap entry points were found, "
+            "but no valid URL sets could be extracted."
+        )
+
+        if resolution_errors:
+
+            st.dataframe(
+                pd.DataFrame(resolution_errors),
+                use_container_width=True,
+                hide_index=True
+            )
+
+        st.stop()
+
+    # --------------------------------------------------
+    # EXTRACT URLS
+    # --------------------------------------------------
+
+    with st.spinner(
+        f"Extracting URLs from {len(final_sitemaps)} sitemap files..."
+    ):
+
+        sitemap_results, extraction_errors = extract_all_sitemaps(
+            final_sitemaps
+        )
+
+    # --------------------------------------------------
+    # COMBINE RESULTS
+    # --------------------------------------------------
+
+    all_urls = []
+
+    for result in sitemap_results.values():
+
+        all_urls.extend(result["data"])
+
+    if not all_urls:
+
+        st.error(
+            "Sitemap files were found, but no URLs could be extracted."
+        )
+
+        if extraction_errors:
+
+            st.dataframe(
+                pd.DataFrame(extraction_errors),
+                use_container_width=True,
+                hide_index=True
+            )
+
+        st.stop()
+
+    # --------------------------------------------------
+    # SAVE RESULTS IN SESSION STATE
+    # --------------------------------------------------
+
+    st.session_state["sitemap_scan_results"] = {
+        "website": base_url,
+        "sitemap_results": sitemap_results,
+        "all_urls": all_urls,
+        "diagnostics": diagnostics,
+        "errors": resolution_errors + extraction_errors,
+        "scan_date": datetime.now().strftime(
+            "%d %b %Y %H:%M:%S"
+        )
+    }
+
+
+# ==================================================
+# 18. DISPLAY RESULTS
+# ==================================================
+
+if "sitemap_scan_results" in st.session_state:
+
+    scan = st.session_state["sitemap_scan_results"]
+
+    sitemap_results = scan["sitemap_results"]
+    all_urls = scan["all_urls"]
+
+    st.divider()
+
+    st.subheader("Extraction Summary")
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Sitemap Files",
+        len(sitemap_results)
+    )
+
+    col2.metric(
+        "Total URLs Extracted",
+        len(all_urls)
+    )
+
+    col3.metric(
+        "Unique URLs",
+        len(set(
+            row["Full URL"] for row in all_urls
+        ))
+    )
+
+    st.success("Sitemap extraction completed successfully!")
+
+    st.caption(
+        f"Website: {scan['website']} | "
+        f"Scan Date: {scan['scan_date']}"
+    )
+
+    # --------------------------------------------------
+    # ALL URLS
+    # --------------------------------------------------
+
+    st.divider()
+
+    st.subheader("All Extracted URLs")
+
+    all_df = pd.DataFrame(
+        all_urls,
+        columns=URL_COLUMNS
+    )
+
+    st.dataframe(
+        all_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.download_button(
+        label="⬇️ Download All URLs (CSV)",
+        data=create_csv(all_urls),
+        file_name="sitemap_all_urls.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    # --------------------------------------------------
+    # INDIVIDUAL SITEMAP RESULTS
+    # --------------------------------------------------
+
+    st.divider()
+
+    st.subheader("Individual Sitemap Details")
+
+    for index, (sitemap_url, result) in enumerate(
+        sitemap_results.items()
+    ):
+
+        with st.expander(
+            f"{result['name']} — {len(result['data'])} URLs"
+        ):
+
+            st.caption(sitemap_url)
+
+            df = pd.DataFrame(
+                result["data"],
+                columns=URL_COLUMNS
+            )
+
+            st.dataframe(
+                df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.download_button(
+                label="⬇️ Download This Sitemap (CSV)",
+                data=create_csv(result["data"]),
+                file_name=f"sitemap_{index + 1}.csv",
+                mime="text/csv",
+                key=f"download_sitemap_{index}"
+            )
+
+    # --------------------------------------------------
+    # DIAGNOSTICS
+    # --------------------------------------------------
+
+    if scan["diagnostics"]:
+
+        with st.expander("Sitemap Discovery Diagnostics"):
+
+            st.dataframe(
+                pd.DataFrame(scan["diagnostics"]),
+                use_container_width=True,
+                hide_index=True
+            )
+
+    # --------------------------------------------------
+    # ERRORS
+    # --------------------------------------------------
+
+    if scan["errors"]:
+
+        with st.expander(
+            f"Extraction Issues ({len(scan['errors'])})"
+        ):
+
+            st.dataframe(
+                pd.DataFrame(scan["errors"]),
+                use_container_width=True,
+                hide_index=True
+            )
+
